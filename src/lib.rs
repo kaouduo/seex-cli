@@ -1,7 +1,7 @@
-//! SeEx by Ref42 — local CLI adaptation. See LICENSE and README.CLI.md.
 pub mod altium;
 pub mod batch;
 pub mod bom;
+pub mod cadence;
 pub mod cli;
 pub mod config;
 pub mod easyeda;
@@ -11,7 +11,13 @@ pub mod extract;
 pub mod kicad;
 pub mod lceda;
 pub mod lcsc;
+pub mod library_tools;
 pub mod metadata;
+pub mod model_placement;
 pub mod monitor;
+pub mod progress;
 pub mod project_scan;
+pub mod step_logo;
+pub mod step_model;
+pub mod text_export;
 pub mod util;

@@ -1,143 +1,251 @@
-> **This fork adds a CLI.** See [README.CLI.md](README.CLI.md) for commands and Windows build instructions, and [UPSTREAM.md](UPSTREAM.md) for attribution. Build the original GUI with `--features gui`.
+> This branch is a CLI port of SeEx 5.0; the GUI is not configured or validated. See [CLI port notes](README.CLI-PORT.md). The upstream project description follows.
+
+<div align="center">
+  <img src="assets/icons/seex.svg" alt="SeEx Logo" width="200"/>
+</div>
+
+<div align="center">
+
+[![release](https://img.shields.io/github/v/release/kurveno/seex?display_name=tag)](https://github.com/kurveno/seex/releases) [![license](https://img.shields.io/badge/license-Non--Commercial-blue)](LICENSE) [![CI](https://img.shields.io/github/actions/workflow/status/kurveno/seex/ci.yml)](https://github.com/kurveno/seex/actions/workflows/ci.yml) [![downloads](https://img.shields.io/github/downloads/kurveno/seex/total)](https://github.com/kurveno/seex/releases)
+
+![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white) ![GPUI](https://img.shields.io/badge/UI-gpui--kit-8b5cf6) ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6?logo=windows&logoColor=white) ![tokio](https://img.shields.io/badge/Async-tokio-14b8a6) ![reqwest](https://img.shields.io/badge/HTTP-reqwest-2ea44f)
+
+</div>
 
 <p align="center">
-  <img src="assets/icons/seex.svg" alt="SeEx icon" width="200" />
+  <a href="./README.en.md">English</a> | <a href="./README.md">简体中文</a>
 </p>
 
-<h1 align="center">SeEx (Seek and Export)</h1>
+**SeEx** is a desktop tool that batch-exports LCSC components into formats that Altium Designer (AD), KiCad and Cadence (OrCAD Capture / Allegro) can use.
 
-<p align="center">
-  <strong>Batch export LCSC components in formats supported by Altium Designer (AD) and KiCad.</strong>
-</p>
+## ✨ Features
 
-<p align="center"><a href="README.en.md">English</a> | <a href="README.md">简体中文</a></p>
+### KiCad
 
----
+- Export `Symbol`, `Footprint` and `3D` model formats that KiCad can use.
+- Export in batches, or one at a time.
 
-## Before You Start
+### Altium Designer (AD)
+
+- Export a component's `schlib` and `pcblib` on its own (`pcblib` already embeds the `step` model).
+- Export in batches as well.
+- Export several components into one `schlib`/`pcblib`, i.e. a merged export.
+
+### Cadence (OrCAD Capture / Allegro)
+
+- Bind the `Cadence` installation folder on the **Export** page once, before the first export.
+- `seex` runs the local `tclsh` and `allegro.exe` to build the `.olb`, `.dra`, `.psm` and `.pad`; no importing or `SKILL` loading inside `Cadence`.
+- Export `3D` models (`step`), with the model already mapped into the footprint at the position EasyEDA uses.
+- Standard packages (chip resistors and capacitors, `SOT`, `SOD`, `SOIC`, `QFN`, ...) get lands calculated per `IPC-7352` and checked against the manufacturer's; other packages keep the manufacturer's lands, with silkscreen, assembly layer and place bound generated per `IPC-7352`.
+- Output goes to `<output>/<library>_cadence/` by default.
+
+### Shared
+
+- All targets support exporting metadata in Chinese or English.
+- All targets support multi-threaded downloads.
+- All targets support adding new components to an existing library previously exported by `seex`.
+- All targets support a custom schematic stroke and fill colour.
+- All targets support exporting `3D` models on their own.
+- The LCEDA logo (watermark) is removed from `3D` models by default and the model rebuilt; when it cannot be removed safely the original model is kept, and those components are listed in the export result.
+
+## 🔄 Workflow
+
+<div align="center">
+  <img src="imgs/workflow.png" alt="npnp/seex workflow: LCSC part numbers → seex / npnp → KiCad, Altium, Cadence" width="900"/>
+</div>
+
+## 📸 Screenshots
+
+<table>
+  <summary>SeEx GUI</summary>
+
+  <table>
+    <tr>
+      <td><img src="imgs/seex_layout/en/1.png" width="600" /></td>
+      <td><img src="imgs/seex_layout/en/2.png" width="600" /></td>
+      <td><img src="imgs/seex_layout/en/3.png" width="600" /></td>
+    </tr>
+    <tr>
+      <td><img src="imgs/seex_layout/en/4.png" width="600" /></td>
+      <td><img src="imgs/seex_layout/en/5.png" width="600" /></td>
+    </tr>
+  </table>
+</table>
+
+### Export examples
+
+<table>
+  <summary>KiCad symbol and footprint examples</summary>
+
+  <table>
+    <tr>
+      <td><img src="imgs/showcase/kicad/sch_pcb/sch_pcb_1.png" alt="KiCad symbol and footprint example 1" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/sch_pcb/sch_pcb_2.png" alt="KiCad symbol and footprint example 2" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/sch_pcb/sch_pcb_3.png" alt="KiCad symbol and footprint example 3" width="420" /></td>
+    </tr>
+    <tr>
+      <td><img src="imgs/showcase/kicad/sch_pcb/sch_pcb_4.png" alt="KiCad symbol and footprint example 4" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/sch_pcb/sch_pcb_5.png" alt="KiCad symbol and footprint example 5" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/sch_pcb/sch_pcb_6.png" alt="KiCad symbol and footprint example 6" width="420" /></td>
+    </tr>
+  </table>
+</table>
+
+<table>
+  <summary>KiCad 3D model examples</summary>
+
+  <table>
+    <tr>
+      <td><img src="imgs/showcase/kicad/3d_models/SOT-89-3.png" alt="SOT-89-3" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/3d_models/TSSOP-20.png" alt="TSSOP-20" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/3d_models/QFN-80.png" alt="QFN-80" width="420" /></td>
+    </tr>
+    <tr>
+      <td><img src="imgs/showcase/kicad/3d_models/SOIC-8.png" alt="SOIC-8" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/3d_models/SOIC-14.png" alt="SOIC-14" width="420" /></td>
+      <td><img src="imgs/showcase/kicad/3d_models/LQFP-48.png" alt="LQFP-48" width="420" /></td>
+    </tr>
+  </table>
+</table>
+
+<table>
+  <summary>Altium SCH + 3D model examples</summary>
+
+  <table>
+    <tr>
+      <td><img src="imgs/showcase/ad/sch_3d/2N2222AU.png" alt="2N2222AU" width="420" /></td>
+      <td><img src="imgs/showcase/ad/sch_3d/CH32V003F4P6.png" alt="CH32V003F4P6" width="420" /></td>
+      <td><img src="imgs/showcase/ad/sch_3d/ESP32-S31NRV16.png" alt="ESP32-S31NRV16" width="420" /></td>
+    </tr>
+    <tr>
+      <td><img src="imgs/showcase/ad/sch_3d/NE555DR.png" alt="NE555DR" width="420" /></td>
+      <td><img src="imgs/showcase/ad/sch_3d/SN74HC04DR.png" alt="SN74HC04DR" width="420" /></td>
+      <td><img src="imgs/showcase/ad/sch_3d/STM32F103C8T6.png" alt="STM32F103C8T6" width="420" /></td>
+    </tr>
+  </table>
+</table>
+
+<table>
+  <summary>Altium PCB examples</summary>
+
+  <table>
+    <tr>
+      <td><img src="imgs/showcase/ad/pcd/sot89-3.png" alt="sot89-3" width="420" /></td>
+      <td><img src="imgs/showcase/ad/pcd/tssop-20.png" alt="tssop-20" width="420" /></td>
+      <td><img src="imgs/showcase/ad/pcd/qfn-80.png" alt="qfn-80" width="420" /></td>
+    </tr>
+    <tr>
+      <td><img src="imgs/showcase/ad/pcd/soic-8.png" alt="soic-8" width="420" /></td>
+      <td><img src="imgs/showcase/ad/pcd/soic-14.png" alt="soic-14" width="420" /></td>
+      <td><img src="imgs/showcase/ad/pcd/lqfp-48.png" alt="lqfp-48" width="420" /></td>
+    </tr>
+  </table>
+</table>
+
+## 🖥️ Supported EDA Versions
+
+> [!NOTE]
+> These are only the versions known so far; SeEx may well support more. If a library exported by `seex` cannot be opened in an older `EDA` release, please open an `issue` and compatibility will be considered.
+
+- `KiCad 9.0` ~ `Latest`
+- `Altium Designer 23.x` ~ `Latest`
+- `Cadence SPB 25.1` ~ `26.1` (OrCAD X Capture / Allegro X); a licensed `Allegro` product is required
+
+## 🚀 Install and Use
+
+### Download
+
+Download the archive for your platform from [Releases](https://github.com/kurveno/seex/releases), unpack it and run `seex.exe` — no installation needed.
+
+### Build from source
+
+```bash
+git clone https://github.com/kurveno/seex.git
+cd seex
+cargo build --release
+```
+
+The executable is written to `target/release/seex.exe`.
+
+### Basic flow
+
+1. On the `Monitor` page, copy a part number from the LCSC store (e.g. `C2040`), or import an ID file.
+2. Open the `Export` page and choose the `Altium`, `KiCad` or `Cadence` target and the export scope; for `Cadence`, bind the installation folder first.
+3. Click `Export library`, then pick up the generated library files from the output folder.
+
+## 📖 Project History
+
+The project history, in chronological order:
+
+- `nlbn` (Nice Library Bring Now)
+  - no longer maintained
+- `npnp` (Normalize Pin Net Pad)
+  - still maintained (a sister project of `seex`)
+- `seex` (Seek and Export)
+  - still maintained (a sister project of `npnp`)
+
+A little grumbling:
+
+- When this project had not been released yet there was almost nothing like it on the market; for some reason there are many similar projects lately, which is a good thing — at least everyone has something to do. But a tool like this really is not worth reskinning and putting up for sale on some platform; that is genuinely tasteless. The point of a basic tool is that every developer can use it, not to get clever about making money. Really tasteless. 🤣
+
+## 🧩 Sister Project
+
+- [npnp](https://github.com/kurveno/npnp) is the `cli` version of `seex`, and is better suited to being called directly by `AI`/agents.
+  - You can even have `AI` analyse a project for you, and then call `npnp` to export the components it needs. That way you no longer have to search and pick parts by hand — you only have to verify the result.
+  - If you already have the part numbers to export, even better: feed them straight to `npnp`.
+  - You can also use `npnp` as a `CI` tool.
+
+## 🗺️ Roadmap
+
+- Support more `EDA` tools, such as `pads`.
+- Keep improving the current workflow and fix more hidden `bugs`.
+- Keep improving the interaction and the user experience, refine the icons, and try new design languages.
+
+## 🤝 Contributing
+
+- Has software design experience and can help maintain the software over time.
+- Has good taste; your suggestions would be very welcome.
+- "Designers" who can help redesign the software's icon, the interface layout, and so on.
+- If you have tokens to spare and are interested in this project, feel free to give it a go: the project does not reject `AI`, it only asks that every author on a submitted `PR` is a real living person.
+- Contributing code is not required — every suggestion that makes `seex` and `npnp` better will be considered, and will be thanked at the end of this file.
+
+## 🙏 Acknowledgements
+
+The entries are in no particular order; they follow the development timeline.
+
+### References
+
+- [`easyeda2kicad`](https://github.com/uPesy/easyeda2kicad.py)@[uPesy](https://github.com/uPesy)
+  - Although it only supports `KiCad`, it gave me some of the inspiration. It is an excellent tool, and the vast majority of EasyEDA import plugins for `KiCad` on the market are built on top of it.
+- `IPC-7352(2023)` https://dokumen.pub/qdownload/ipc-7352-generic-guideline-for-land-pattern-design.html
+  - Used for rebuilding the `3D` models.
+
+### Thanks
+
+- 菊猫
+  - Gave me part of my `TOKEN`. I also paid for some of it myself, but in the end it worked out as roughly half bought and half donated. `opus 4.6` was still very good at the time, and I leaned on it heavily to implement a lot of features and lay a good foundation.
+- emoji老弟@[z217-cpu](https://github.com/z217-cpu)
+  - Helped me test multi-platform compatibility from the very start of the project until now; thank you very much!
+- 🐏🐏@[Cloud-Lightning](https://github.com/Cloud-Lightning)
+  - Has used `seex` in several projects and gave me a great deal of practical advice; thank you very much!
+- c大佬@[linHx54](https://github.com/linHx54)
+  - Provided the `Cadence` export support, and the `3D` model rebuild feature so that models no longer carry the cloud-pattern or text `Logo`; thank you very much!
+- Everyone in WeChat groups `1` and `2`
+  - They did not mind me posting `seex` and `npnp` updates in those groups; on the contrary, they were very supportive. Thank you very much!
+- All users
+  - Without your downloads and `star`s this project might have been shelved; thank you very much!
+
+## 📄 License
+
+This project uses the custom **SeEx Non-Commercial Share-Alike License 1.0**: studying, modifying and redistributing are allowed, **commercial use of any kind is not**, and modified works must be shared under the same license. The full terms are in [LICENSE](LICENSE).
 
 > [!NOTE]
 > Although the source code is fully public, please follow the [LICENSE](LICENSE) when using this project.
 
-The project history, in chronological order:
+## Copyright Notice
 
-- The project began with `nlbn` (Nice Library Bring now, a pun on "拿来吧你"). It was open-sourced and received a number of stars, but was later uploaded to `Gitee` without permission. I stopped maintaining `nlbn` and realized that many people do not read the `README` or `License`, and have little respect for copyright or other people's work. Since the project originally only had an English README, which many people could not understand, `nlbn` is no longer maintained.
-- While developing `nlbn`, I reverse-engineered parts of the `Altium Designer` file format and gradually created `npnp` (Normalize Pin Net Pad, a pun on "牛批牛批"). It was also open-sourced and copied. A corresponding `GUI` tool was then created using `tauri2`. Although it was rough, it helped many users solve their problems.
-- That GUI tool became the current `seex` (Seek and Export). It originally called the `npnp` `cli` for exports, which meant maintaining two repositories. After the refactor, `seex` no longer depends on `npnp`; it contains the required functionality directly and uses the `egui/eframe` GUI framework. `npnp` may also continue to be maintained for users who need it in `CI` workflows.
-- If you have a feature you would like to see, please contact me. Email: `lampmud@163.com` / `ybinlew@gmail.com`. You can also open an issue.
-- Please do not rewrite this tool in `python`. Python is not my `taste`. Thank you for understanding.
+`Altium` and `Altium Designer` are trademarks of Altium Limited; `Cadence`, `OrCAD` and `Allegro` are trademarks of Cadence Design Systems, Inc.; `LCSC`, `LCEDA` and `JLC` are trademarks of Shenzhen JLC Technology Group Co., Ltd. `KiCad` is the name and mark of the KiCad project and its developer community, released under the GPL. This project is not affiliated with or endorsed by any of these companies or projects; the names are used only to describe compatibility.
 
-## What Can SeEx Do?
+## Star History
 
-### KiCad
-
-- [x] Export KiCad-compatible `Symbol`, `Footprint`, and `3D` model formats.
-- [x] Export these formats in batches or individually, including standalone `step` model exports.
-
-### Altium Designer (AD)
-
-- [x] Export individual `schlib` and `pcblib` libraries. `pcblib` includes the `step` model.
-- [x] Support batch export.
-- [x] Export multiple components into one merged `schlib` and `pcblib` library.
-
-### Shared Features
-
-- [x] Export metadata in Chinese or English.
-- [x] Use multiple threads for downloads.
-- [x] Add new components to existing libraries exported by `seex`.
-- [x] Customize schematic stroke and fill colors.
-- [x] Export `3D` models independently.
-
-## Supported EDA Versions
-
-> [!NOTE]
-> These are the versions currently known to work. SeEx may support additional versions. If a library exported by SeEx cannot be opened by an older EDA version, please open an issue so compatibility can be considered.
-
-- [x] `KiCad 9.0` to `Latest`
-- [x] `Altium Designer 23.x` to `Latest`
-
-## What Is Planned?
-
-- [ ] Support more `EDA` tools, such as `allegro` and `pads`.
-- [ ] Continue improving the current workflow and fix more hidden `bugs`.
-- [ ] Keep improving interactions and usability, refine the icons, and try new design languages.
-- [ ] Explore a broadly applicable way to remove or hide parts of `3D` models, such as specific markings.
-
-## Who Would SeEx Like to Contribute?
-
-- [x] People with software design experience who can help maintain the software over time.
-- [x] People with good visual judgment who can provide valuable design feedback.
-- [x] Designers who can help redesign the software icon and interface layout.
-- [x] People who may have a better name for the software.
-
-## What Will SeEx Not Support?
-
-> [!NOTE]
-> 1. SeEx will not add a `3D` model preview. Some derivative tools may include this feature, but I consider it unnecessary: preview it directly in the component store instead. Adding it to `seex` would take up interface space and memory.
-> 2. The GUI framework will not be replaced in the short term unless a better framework becomes available.
-
-<table>
-  <summary>SeEx GUI Preview</summary>
-
-  <table>
-    <tr>
-      <td><img src="imgs/1.png" width="600" /></td>
-      <td><img src="imgs/2.png" width="600" /></td>
-    </tr>
-    <tr>
-      <td><img src="imgs/3.png" width="600" /></td>
-      <td><img src="imgs/4.png" width="600" /></td>
-    </tr>
-  </table>
-</table>
-
-### Export Examples
-
-<table>
-  <summary>KiCad examples</summary>
-  <tr>
-    <td align="center"><img src="imgs/kicad_symbol.png" alt="KiCad symbol" width="280" /><br /><sub>Symbol library</sub></td>
-    <td align="center"><img src="imgs/kicad_footprint.png" alt="KiCad footprint" width="280" /><br /><sub>Footprint library</sub></td>
-    <td align="center"><img src="imgs/kicad_3dmodel.png" alt="KiCad 3D model" width="280" /><br /><sub>3D model</sub></td>
-  </tr>
-</table>
-
-<table>
-  <summary>Altium PCB library examples</summary>
-
-  <table>
-    <tr>
-      <td><img src="imgs/pcb_01.png" alt="Altium PCB example 1" width="420" /></td>
-      <td><img src="imgs/pcb_02.png" alt="Altium PCB example 2" width="420" /></td>
-      <td><img src="imgs/pcb_03.png" alt="Altium PCB example 3" width="420" /></td>
-    </tr>
-    <tr>
-      <td><img src="imgs/pcb_04.png" alt="Altium PCB example 4" width="420" /></td>
-      <td><img src="imgs/pcb_05.png" alt="Altium PCB example 5" width="420" /></td>
-      <td><img src="imgs/pcb_06.png" alt="Altium PCB example 6" width="420" /></td>
-    </tr>
-  </table>
-</table>
-
-<table>
-  <summary>Altium SchLib examples</summary>
-
-  <table>
-    <tr>
-      <td><img src="imgs/sch_01.png" alt="Altium SchLib example 1" width="420" /></td>
-      <td><img src="imgs/sch_02.png" alt="Altium SchLib example 2" width="420" /></td>
-      <td><img src="imgs/sch_03.png" alt="Altium SchLib example 3" width="420" /></td>
-    </tr>
-    <tr>
-      <td><img src="imgs/sch_04.png" alt="Altium SchLib example 4" width="420" /></td>
-      <td><img src="imgs/sch_05.png" alt="Altium SchLib example 5" width="420" /></td>
-      <td><img src="imgs/sch_06.png" alt="Altium SchLib example 6" width="420" /></td>
-    </tr>
-  </table>
-</table>
-
-## References And Thanks
-
-- Thanks to [`easyeda2kicad`](https://github.com/uPesy/easyeda2kicad.py) and [uPesy](https://github.com/uPesy) for the project's original inspiration. It is an excellent tool, and most EasyEDA import plugins related to `KiCad` are based on it.
-- Thanks to the community member 菊猫 for providing part of the `TOKEN`. I also paid for some of it, but the final result was roughly half purchased and half donated. `opus 4.6` was still very useful at the time, and it helped implement many features and establish a good foundation.
-- Thanks to everyone who helped test the project, including emoji老弟 @[z217-cpu](https://github.com/z217-cpu), 🐏🐏 @[Cloud-Lightning](https://github.com/Cloud-Lightning), and others.
+[![Star History Chart](https://api.star-history.com/chart?repos=kurveno/seex&type=date&legend=top-left)](https://www.star-history.com/?repos=kurveno%2Fseex&type=date&legend=top-left)

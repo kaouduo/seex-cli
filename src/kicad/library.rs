@@ -439,7 +439,11 @@ impl LibraryManager {
         Ok((footprint_path, FileWriteStatus::Written))
     }
 
-    /// Write only STEP model
+    /// Write only STEP model, as EasyEDA authored it.
+    ///
+    /// The model is not moved: where it sits on the footprint is EasyEDA's recorded placement, and
+    /// the footprint carries it in the model block (see `crate::model_placement`), the same way the
+    /// Cadence export hands Allegro the transform.
     pub fn write_step_model(&self, model_name: &str, step_data: &[u8]) -> Result<PathBuf> {
         let step_path = self.get_step_path(model_name);
 
@@ -631,6 +635,26 @@ mod tests {
 
         assert_eq!(first.1, FileWriteStatus::Written);
         assert_eq!(second.1, FileWriteStatus::Skipped);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn writes_step_models_as_easyeda_authored_them() {
+        let root = temp_dir("step-placement");
+        let manager = LibraryManager::new(&root);
+        manager.create_directories().unwrap();
+
+        // The geometry is not moved any more: EasyEDA's placement goes into the footprint's model
+        // block (see `crate::model_placement`), so the file has to keep the authored coordinates.
+        let step = "ISO-10303-21;\nDATA;\n#900 = CARTESIAN_POINT ( 'NONE',  ( 0.0, 0.0, -0.83 ) ) ;\nENDSEC;\nEND-ISO-10303-21;\n";
+
+        let path = manager
+            .write_step_model("SOP-16_C2904739", step.as_bytes())
+            .unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+
+        assert_eq!(written, step);
 
         let _ = fs::remove_dir_all(root);
     }

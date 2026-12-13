@@ -473,6 +473,7 @@ impl SymbolImporter {
             start_angle,
             end_angle,
             stroke_width: 1.0,
+            points: None,
         })
     }
 
@@ -515,6 +516,14 @@ impl SymbolImporter {
                         sweep,
                     ) {
                         let radius = (rx + ry) / 2.0;
+                        let points = conv.svg_arc_points(
+                            current_pos,
+                            (x, y),
+                            (rx, ry),
+                            angle,
+                            large_arc,
+                            sweep,
+                        );
                         arcs.push(EeArc {
                             x: cx,
                             y: cy,
@@ -522,6 +531,7 @@ impl SymbolImporter {
                             start_angle,
                             end_angle,
                             stroke_width: 1.0,
+                            points,
                         });
                     }
 
@@ -851,6 +861,13 @@ impl FootprintImporter {
             None
         };
 
+        // Field 14 holds the two end points of an oval drill, in canvas coordinates.
+        let hole_points = if fields.len() > 14 {
+            fields[14].to_string()
+        } else {
+            String::new()
+        };
+
         Ok(EePad {
             number,
             shape,
@@ -861,6 +878,7 @@ impl FootprintImporter {
             rotation,
             hole_radius,
             hole_length,
+            hole_points,
             points,
             layer_id,
         })

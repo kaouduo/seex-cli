@@ -1,9 +1,10 @@
 # SeEx CLI 本地改版
 
+> 本分支是 SeEx 5.0 的 CLI 移植版，v5 GUI 尚未配置或验证。具体范围和构建命令请参阅 [README.CLI-PORT.md](README.CLI-PORT.md)。
+
 SeEx by Ref42：https://github.com/ref42/seex 。保留原 LICENSE；本地改动见 UPSTREAM.md。
 
-本工具复用 seex 的网络接口、符号/封装转换和模型下载代码。原 GUI 仍为
-`seex.exe`，新增控制台程序为 `seex-cli.exe`，没有安装 MCP 服务。
+本工具复用 seex 的网络接口、符号/封装转换和模型下载代码。控制台程序为 `seex-cli.exe`，没有安装 MCP 服务。
 
 ## Windows 编译
 
@@ -16,8 +17,7 @@ cd path\to\seex-cli
 .\dist\seex-cli.exe --help
 ```
 
-GUI 可另外执行 `cargo build --release --features gui --bin seex`。改版不修改 GUI 的原有交互。
-CLI 默认不编译图形界面依赖。
+本分支未配置或验证 GUI。CLI 默认不编译图形界面依赖。
 
 ## 命令
 

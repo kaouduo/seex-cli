@@ -15,10 +15,14 @@ pub fn normalize_path_string(path: &str) -> String {
 }
 
 pub fn default_save_path(filename: &str) -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(filename)))
-        .map(|p| normalize_path_string(&p.to_string_lossy()))
+    directories::UserDirs::new()
+        .map(|dirs| {
+            dirs.document_dir()
+                .unwrap_or(dirs.home_dir())
+                .join("SeEx")
+                .join(filename)
+        })
+        .map(|path| normalize_path_string(&path.to_string_lossy()))
         .unwrap_or_else(|| filename.to_string())
 }
 
@@ -45,6 +49,13 @@ pub struct MonitorState {
     pub keyword: String,
     pub initialized: bool,
     pub monitoring: bool,
+    resume_pending: bool,
+    /// Clipboard sequence number of the last read, or of the clipboard as it was when
+    /// monitoring was resumed. It tells a new copy from another poll of the same
+    /// clipboard, which matters because the text alone cannot: copying the same id
+    /// twice is two sightings, and the clipboard left over from a pause must not be
+    /// imported at all.
+    last_sequence: Option<u64>,
     pub match_debug_log: Vec<String>,
     pub export_target: String,
     pub export_output_path: String,
@@ -53,6 +64,7 @@ pub struct MonitorState {
     pub export_progress: Option<ExportProgressState>,
     pub export_mode: String,
     pub export_kicad_mode: String,
+    pub export_cadence_mode: String,
     pub export_merge: bool,
     pub export_append: bool,
     pub export_library_name: String,
@@ -60,6 +72,17 @@ pub struct MonitorState {
     pub export_continue_on_error: bool,
     pub export_lcsc_english: bool,
     pub export_force: bool,
+    pub export_cadence_root: String,
+    pub export_allegro_product: String,
+    pub export_cadence_olb: String,
+    pub export_cadence_footprint_dir: String,
+    pub export_cadence_padstack_dir: String,
+    pub export_cadence_model_dir: String,
+    pub export_cadence_keep_model_logo: bool,
+    /// Symbols go into a new Capture library instead of the chosen one.
+    pub export_cadence_new_library: bool,
+    /// Rebuild downloaded 3D models without the EasyEDA logo.
+    pub export_remove_model_logo: bool,
     pub matched_save_path: String,
     pub bom_language: String,
     pub bom_running: bool,
@@ -75,6 +98,8 @@ impl MonitorState {
             keyword: String::new(),
             initialized: false,
             monitoring: true,
+            resume_pending: false,
+            last_sequence: None,
             match_debug_log: Vec::new(),
             export_target: "altium".to_string(),
             export_output_path: "export_export".to_string(),
@@ -83,6 +108,7 @@ impl MonitorState {
             export_progress: None,
             export_mode: "full".to_string(),
             export_kicad_mode: "full".to_string(),
+            export_cadence_mode: "full".to_string(),
             export_merge: false,
             export_append: false,
             export_library_name: "SeExMerged".to_string(),
@@ -90,6 +116,15 @@ impl MonitorState {
             export_continue_on_error: false,
             export_lcsc_english: false,
             export_force: false,
+            export_cadence_root: String::new(),
+            export_allegro_product: String::new(),
+            export_cadence_olb: String::new(),
+            export_cadence_footprint_dir: String::new(),
+            export_cadence_padstack_dir: String::new(),
+            export_cadence_model_dir: String::new(),
+            export_cadence_keep_model_logo: false,
+            export_cadence_new_library: false,
+            export_remove_model_logo: true,
             matched_save_path: default_save_path("matched.csv"),
             bom_language: "chinese".to_string(),
             bom_running: false,
@@ -147,30 +182,99 @@ impl MonitorState {
         }
     }
 
-    pub fn process_clipboard_change(&mut self, content: String) -> bool {
+    pub fn set_monitoring(&mut self, enabled: bool) {
+        self.set_monitoring_at(enabled, clipboard_sequence_number());
+    }
+
+    /// `sequence` is the clipboard's sequence number at the moment of the change, when
+    /// the platform has one.
+    pub(crate) fn set_monitoring_at(&mut self, enabled: bool, sequence: Option<u64>) {
+        if enabled && !self.monitoring {
+            // Whatever is on the clipboard now was copied while we were not listening,
+            // so mark that exact clipboard as seen. Skipping the next read instead
+            // threw away a copy made right after resuming (the poll runs on a timer,
+            // so the next read can be a whole interval later), and the skipped text
+            // stayed in `last_content`, which made re-copying that id look unchanged.
+            match sequence {
+                Some(sequence) => {
+                    self.last_sequence = Some(sequence);
+                    self.resume_pending = false;
+                }
+                None => self.resume_pending = true,
+            }
+        }
+        self.monitoring = enabled;
+    }
+
+    /// `sequence` is the clipboard's sequence number when `content` was read, if the
+    /// platform has one.
+    pub(crate) fn process_clipboard_read(
+        &mut self,
+        content: String,
+        sequence: Option<u64>,
+    ) -> bool {
         if !self.monitoring {
             return false;
         }
 
+        if std::mem::take(&mut self.resume_pending) {
+            self.remember_read(&content, sequence);
+            self.initialized = true;
+            return false;
+        }
         let trimmed = content.trim().to_string();
         if trimmed.is_empty() {
             return false;
         }
 
-        if !self.initialized {
-            self.last_content = trimmed;
+        if self.is_the_same_clipboard(&trimmed, sequence) {
+            // Polling reads the same clipboard several times a second, and the first
+            // read after a resume reads the clipboard the user left behind. Neither
+            // is a copy.
             self.initialized = true;
-            self.add_debug_log("Listener initialized".to_string());
+            // A manual import leaves the generation unset; remember this one so the
+            // next read of the same clipboard is recognised by its number.
+            if sequence.is_some() {
+                self.last_sequence = sequence;
+            }
             return false;
         }
 
-        if trimmed == self.last_content {
-            return false;
+        if !self.initialized {
+            self.remember_read(&trimmed, sequence);
+            self.initialized = true;
+            // On initialization, check if content has IDs we care about
+            if extract_lcsc_ids(&trimmed).is_empty() {
+                // Just initialize without processing
+                self.add_debug_log("Listener initialized".to_string());
+                return false;
+            }
+            // Initialize and process this content since it has valid IDs
+            self.add_debug_log("Listener initialized with valid content".to_string());
+            self.record_import(trimmed, "Initial content");
+            return true;
         }
 
-        self.last_content = trimmed.clone();
+        self.remember_read(&trimmed, sequence);
         self.record_import(trimmed, "New content");
         true
+    }
+
+    fn remember_read(&mut self, content: &str, sequence: Option<u64>) {
+        self.last_content = content.trim().to_owned();
+        self.last_sequence = sequence;
+    }
+
+    /// Whether this read still shows the clipboard we already saw.
+    ///
+    /// With a sequence number this is exact: a copy of text identical to the previous
+    /// one still bumps it, so that copy is a sighting of its own. Without one, only a
+    /// changed text proves that something was copied.
+    fn is_the_same_clipboard(&self, trimmed: &str, sequence: Option<u64>) -> bool {
+        match (sequence, self.last_sequence) {
+            (Some(current), Some(previous)) => current == previous,
+            _ => trimmed == self.last_content,
+        }
     }
 
     /// Import text supplied explicitly by the user, independent of monitor state.
@@ -248,6 +352,7 @@ impl MonitorState {
     pub fn set_export_target(&mut self, target: String) {
         self.export_target = match target.trim().to_ascii_lowercase().as_str() {
             "kicad" => "kicad".to_string(),
+            "cadence" => "cadence".to_string(),
             _ => "altium".to_string(),
         };
     }
@@ -268,6 +373,19 @@ impl MonitorState {
             "3d" => "3d".to_string(),
             _ => "full".to_string(),
         };
+    }
+
+    pub fn set_export_cadence_mode(&mut self, mode: String) {
+        self.export_cadence_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "symbol" => "symbol".to_string(),
+            "footprint" => "footprint".to_string(),
+            "3d" => "3d".to_string(),
+            _ => "full".to_string(),
+        };
+    }
+
+    pub fn set_export_remove_model_logo(&mut self, remove: bool) {
+        self.export_remove_model_logo = remove;
     }
 
     pub fn set_export_merge(&mut self, merge: bool) {
@@ -336,14 +454,25 @@ impl MonitorState {
     pub fn clear_all(&mut self) {
         self.history.clear();
         self.matched.clear();
-        self.last_content.clear();
-        self.initialized = false;
+        // What is on the clipboard stays there, and the record of what has been
+        // imported is kept so the monitor recognises it and leaves the cleared
+        // lists alone. Forgetting that record was the original bug — everything
+        // came straight back. Arming a "skip the next read" instead was worse:
+        // if the user copied something new in the next instant, that new copy
+        // was the read that got skipped, and it was never imported at all.
+        self.initialized = true;
         self.match_debug_log.clear();
         self.export_last_result = None;
         self.export_running = false;
         self.export_progress = None;
         self.bom_last_result = None;
         self.bom_running = false;
+    }
+
+    /// Drops the import history, leaving the matched ids alone: the history is
+    /// the log of what was on the clipboard, the matches are what the user keeps.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 
     pub fn get_unique_ids(&self) -> Vec<String> {
@@ -356,6 +485,25 @@ impl MonitorState {
             })
             .collect()
     }
+}
+
+/// The system's clipboard change counter, when it has one.
+///
+/// Windows bumps this on every clipboard change, even when the new text is identical to
+/// the old one. That is what separates a genuine copy from polling the same clipboard
+/// again — including a copy made right after monitoring is resumed, which skipping the
+/// next read used to swallow.
+#[cfg(windows)]
+fn clipboard_sequence_number() -> Option<u64> {
+    // Zero means the session has no window station, so there is nothing to track.
+    let sequence =
+        unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    (sequence != 0).then(|| u64::from(sequence))
+}
+
+#[cfg(not(windows))]
+fn clipboard_sequence_number() -> Option<u64> {
+    None
 }
 
 pub struct MonitorHandle {
@@ -372,23 +520,53 @@ impl MonitorHandle {
         let poll_thread = thread::spawn(move || {
             thread::sleep(Duration::from_millis(500));
             let mut clipboard: Option<Clipboard> = None;
+            let mut consecutive_errors = 0u32;
 
             while !stop_poll.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(300));
 
                 if clipboard.is_none() {
                     clipboard = Clipboard::new().ok();
+                    if clipboard.is_none() {
+                        consecutive_errors += 1;
+                        // Exponential backoff on repeated failures
+                        if consecutive_errors > 3 {
+                            thread::sleep(Duration::from_millis(1000));
+                        }
+                        continue;
+                    }
                 }
 
+                // Hold the lock through the read so switching monitoring off
+                // guarantees that no subsequent polling read can start.
+                let Ok(mut monitor) = state_poll.lock() else {
+                    continue;
+                };
+                if !monitor.monitoring {
+                    continue;
+                }
                 if let Some(ref mut clip) = clipboard {
-                    match clip.get_text() {
+                    // The sequence number on both sides of the read pins the text to a
+                    // clipboard generation. When a copy lands mid-read the two differ,
+                    // and the next poll (which reads the settled clipboard) handles it:
+                    // that keeps "the clipboard from the pause" exact instead of
+                    // guessing from timestamps.
+                    let before = clipboard_sequence_number();
+                    let read = clip.get_text();
+                    let settled = clipboard_sequence_number();
+                    match read {
                         Ok(content) => {
-                            if let Ok(mut s) = state_poll.lock() {
-                                s.process_clipboard_change(content);
+                            consecutive_errors = 0;
+                            if before == settled {
+                                monitor.process_clipboard_read(content, settled);
                             }
                         }
                         Err(_) => {
-                            clipboard = None;
+                            consecutive_errors += 1;
+                            // Only reset clipboard handle after multiple consecutive errors
+                            if consecutive_errors > 5 {
+                                clipboard = None;
+                            }
                         }
                     }
                 }
@@ -457,5 +635,140 @@ mod tests {
             )
         );
         assert_eq!(state.get_unique_ids(), vec!["C2927505", "C2040"]);
+    }
+
+    /// A poll read of `content` from clipboard generation `sequence`.
+    ///
+    /// Tests drive the sequence number themselves so that "the user copied something"
+    /// is explicit, instead of depending on the machine's real clipboard.
+    fn read(state: &mut MonitorState, content: &str, sequence: u64) -> bool {
+        state.process_clipboard_read(content.to_string(), Some(sequence))
+    }
+
+    #[test]
+    fn clearing_leaves_the_lists_empty_and_keeps_capturing() {
+        let mut state = MonitorState::new();
+
+        assert!(read(&mut state, "C2040", 1));
+        assert_eq!(state.get_unique_ids(), vec!["C2040"]);
+        assert_eq!(state.history.len(), 1);
+
+        state.clear_all();
+
+        // The clipboard still holds what was cleared: polling it again must not
+        // bring it back.
+        assert!(!read(&mut state, "C2040", 1));
+        assert!(state.matched.is_empty(), "matched must stay empty");
+        assert!(state.history.is_empty(), "history must stay empty");
+
+        // A copy made right after clearing is a new sighting and must be
+        // captured. Skipping the next read to make the clear stick swallowed
+        // exactly this one, which is why capturing appeared to stop.
+        assert!(read(&mut state, "C4242", 2));
+        assert_eq!(state.get_unique_ids(), vec!["C4242"]);
+        assert_eq!(state.history.len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_match_stays_deleted_until_the_clipboard_changes() {
+        let mut state = MonitorState::new();
+        read(&mut state, "C2040\nC4242", 1);
+        let matched = |state: &MonitorState, id: &str| {
+            state.get_unique_ids().iter().any(|matched| matched == id)
+        };
+        assert!(matched(&state, "C2040") && matched(&state, "C4242"));
+
+        let index = state
+            .matched
+            .iter()
+            .position(|entry| entry.lcsc_id == "C2040")
+            .expect("C2040 was matched");
+        state.delete_matched(index);
+
+        // The same clipboard is not read a second time, so the deletion holds.
+        assert!(!read(&mut state, "C2040\nC4242", 1));
+        assert!(!matched(&state, "C2040"), "the deleted id must stay gone");
+        assert!(matched(&state, "C4242"));
+
+        // Copying it again is a new sighting, and that brings it back.
+        assert!(read(&mut state, "C2040", 2));
+        assert!(matched(&state, "C2040"));
+    }
+
+    #[test]
+    fn clearing_the_history_leaves_the_matched_ids_alone() {
+        let mut state = MonitorState::new();
+        read(&mut state, "C2040", 1);
+
+        state.clear_history();
+
+        assert!(state.history.is_empty());
+        assert_eq!(state.get_unique_ids(), vec!["C2040"]);
+        assert!(
+            !read(&mut state, "C2040", 1),
+            "the same clipboard is not imported twice"
+        );
+    }
+
+    #[test]
+    fn the_clipboard_left_over_from_a_pause_is_not_imported() {
+        let mut state = MonitorState::new();
+        read(&mut state, "C1001", 1);
+
+        state.set_monitoring_at(false, Some(1));
+        state.set_monitoring_at(true, Some(2));
+
+        assert!(
+            !read(&mut state, "C1002", 2),
+            "what was copied while paused must not be imported when listening resumes"
+        );
+        assert_eq!(state.get_unique_ids(), vec!["C1001"]);
+    }
+
+    #[test]
+    fn a_copy_made_right_after_resuming_is_captured() {
+        // The poll thread reads the clipboard on a 300ms timer, so a copy made right
+        // after the user resumes used to be the read that "skip the next read" threw
+        // away. The clipboard generation says this copy is newer than the resume, so
+        // it is a sighting.
+        let mut state = MonitorState::new();
+        read(&mut state, "C1001", 1);
+
+        state.set_monitoring_at(false, Some(1));
+        state.set_monitoring_at(true, Some(2));
+
+        assert!(read(&mut state, "C1003", 3));
+        assert_eq!(state.get_unique_ids(), vec!["C1003", "C1001"]);
+    }
+
+    #[test]
+    fn copying_the_same_text_again_is_a_new_sighting() {
+        let mut state = MonitorState::new();
+        assert!(read(&mut state, "C2040", 7));
+        assert!(
+            !read(&mut state, "C2040", 7),
+            "polling the same clipboard is not a copy"
+        );
+
+        // A second copy of the same id bumps the clipboard generation, so it is a new
+        // sighting even though the text is identical. Comparing text alone dropped it,
+        // which made re-copying the id that a resume skipped look like a dead listener.
+        assert!(read(&mut state, "C2040", 8));
+        assert_eq!(state.matched[0].count, 2);
+        assert_eq!(state.history.len(), 2);
+    }
+
+    #[test]
+    fn without_a_sequence_number_the_read_after_resuming_is_skipped() {
+        // Platforms with no clipboard counter fall back to skipping one read: the
+        // clipboard from the pause is still never imported.
+        let mut state = MonitorState::new();
+
+        state.set_monitoring_at(false, None);
+        state.set_monitoring_at(true, None);
+
+        assert!(!state.process_clipboard_read("C1002".to_string(), None));
+        assert!(state.process_clipboard_read("C1003".to_string(), None));
+        assert_eq!(state.get_unique_ids(), vec!["C1003"]);
     }
 }

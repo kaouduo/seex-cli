@@ -4,7 +4,7 @@ use clap::{ArgAction, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(name = "seex-cli")]
-#[command(version = "1.1.2-cli.1")]
+#[command(version = "5.0.0-cli.port")]
 #[command(
     about = "SeEx by Ref42 — local console adapter and read-only EasyEDA Pro project scanner"
 )]

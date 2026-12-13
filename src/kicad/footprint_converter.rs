@@ -1,3 +1,4 @@
+use crate::cli::KicadVersion;
 use crate::easyeda::svg_parser::{SvgCommand, parse_svg_path};
 use crate::easyeda::{ComponentData, FootprintImporter};
 use crate::error::Result;
@@ -13,16 +14,99 @@ pub fn convert_footprint(
     component_data: &ComponentData,
     lib_manager: &LibraryManager,
     lcsc_id: &str,
+    placement: Option<crate::model_placement::Placement>,
 ) -> Result<()> {
-    let ee_footprint = FootprintImporter::parse(&component_data.package_detail)?;
-    let converter = Converter::new(args.kicad_version);
-
     // Use LCSC ID as unique identifier to prevent name collisions
     let footprint_name = format!("{}_{}", sanitize_name(&component_data.title), lcsc_id);
+    let mut ki_footprint = build_ki_footprint(component_data, &footprint_name)?;
+
+    // Add 3D model reference if available
+    if let Some(model_info) = &component_data.model_3d
+        && args.targets_model_3d()
+    {
+        // Use LCSC ID as unique identifier to prevent name collisions
+        let model_name = format!("{}_{}", sanitize_name(&model_info.title), lcsc_id);
+
+        // Prefer STEP format as it's more widely supported
+        let model_lib_name = lib_manager.model_lib_name();
+        let model_dir_name = lib_manager.model_dir_name();
+        let model_path = format!(
+            "${{{}}}/{}/{}.step",
+            model_lib_name, model_dir_name, model_name
+        );
+
+        // EasyEDA records where the model sits on the footprint; the STEP keeps its own
+        // geometry and the model block carries the placement, as the Cadence export does.
+        let placement = placement.unwrap_or(crate::model_placement::Placement {
+            rotation: [
+                0.0,
+                0.0,
+                crate::util::model_rotation_z(model_info.rotation_z),
+            ],
+            offset: [0.0; 3],
+        });
+        ki_footprint.model_3d = Some(kicad::Ki3dModel {
+            path: model_path,
+            offset: (
+                placement.offset[0],
+                placement.offset[1],
+                placement.offset[2],
+            ),
+            scale: (1.0, 1.0, 1.0),
+            rotate: (
+                placement.rotation[0],
+                placement.rotation[1],
+                placement.rotation[2],
+            ),
+        });
+    }
+
+    // Export footprint
+    let exporter = kicad::FootprintExporter::new();
+    let footprint_data = exporter.export(&ki_footprint)?;
+    let (_, status) =
+        lib_manager.write_footprint_if_needed(&ki_footprint.name, &footprint_data, args.force)?;
+
+    match status {
+        FileWriteStatus::Written => log::debug!("Wrote footprint: {}", ki_footprint.name),
+        FileWriteStatus::Skipped => {
+            log::debug!("Skipped existing footprint: {}", ki_footprint.name)
+        }
+    }
+
+    Ok(())
+}
+
+/// The footprint's pads in the units the model placement works in: millimetres, EasyEDA's
+/// Y-down frame, relative to the footprint origin.
+pub fn model_pads(footprint: &kicad::KiFootprint) -> Vec<crate::model_placement::PadRef> {
+    footprint
+        .pads
+        .iter()
+        .filter(|pad| !pad.number.trim().is_empty())
+        .map(|pad| crate::model_placement::PadRef {
+            at: [pad.pos_x * 0.254, pad.pos_y * 0.254],
+            size: [pad.size_x * 0.254, pad.size_y * 0.254],
+            hole: pad.drill.as_ref().map(|drill| drill.diameter * 0.254),
+        })
+        .collect()
+}
+
+/// Convert EasyEDA footprint data into the EDA-neutral `KiFootprint` model.
+///
+/// Coordinates stay in EasyEDA units (1 px = 10 mil) with Y pointing down, relative
+/// to the package bbox origin. A courtyard is generated when the source has none.
+/// No 3D model is attached; callers decide how models are referenced.
+pub fn build_ki_footprint(
+    component_data: &ComponentData,
+    footprint_name: &str,
+) -> Result<kicad::KiFootprint> {
+    let ee_footprint = FootprintImporter::parse(&component_data.package_detail)?;
+    let converter = Converter::new(KicadVersion::V6);
 
     // Convert EasyEDA footprint to KiCad footprint
     let mut ki_footprint = kicad::KiFootprint {
-        name: footprint_name,
+        name: footprint_name.to_string(),
         pads: Vec::new(),
         tracks: Vec::new(),
         circles: Vec::new(),
@@ -323,8 +407,17 @@ pub fn convert_footprint(
                                 mid_angle += std::f64::consts::PI;
                             }
 
-                            let mid_x = cx + rx * mid_angle.cos();
-                            let mid_y = cy + ry * mid_angle.sin();
+                            let (mid_x, mid_y) = converter
+                                .svg_arc_points(
+                                    (start_x, start_y),
+                                    (end_x, end_y),
+                                    (*rx, *ry),
+                                    *angle,
+                                    *large_arc,
+                                    *sweep,
+                                )
+                                .map(|[_, mid, _]| mid)
+                                .unwrap_or((cx + rx * mid_angle.cos(), cy + ry * mid_angle.sin()));
 
                             let adj_start_x = start_x - component_data.package_bbox_x;
                             let adj_start_y = start_y - component_data.package_bbox_y;
@@ -431,43 +524,7 @@ pub fn convert_footprint(
 
     add_generated_courtyard_if_missing(&mut ki_footprint, &converter);
 
-    // Add 3D model reference if available
-    if let Some(model_info) = &component_data.model_3d
-        && args.targets_model_3d()
-    {
-        // Use LCSC ID as unique identifier to prevent name collisions
-        let model_name = format!("{}_{}", sanitize_name(&model_info.title), lcsc_id);
-
-        // Prefer STEP format as it's more widely supported
-        let model_lib_name = lib_manager.model_lib_name();
-        let model_dir_name = lib_manager.model_dir_name();
-        let model_path = format!(
-            "${{{}}}/{}/{}.step",
-            model_lib_name, model_dir_name, model_name
-        );
-
-        ki_footprint.model_3d = Some(kicad::Ki3dModel {
-            path: model_path,
-            offset: (0.0, 0.0, 0.0),
-            scale: (1.0, 1.0, 1.0),
-            rotate: (0.0, 0.0, 0.0),
-        });
-    }
-
-    // Export footprint
-    let exporter = kicad::FootprintExporter::new();
-    let footprint_data = exporter.export(&ki_footprint)?;
-    let (_, status) =
-        lib_manager.write_footprint_if_needed(&ki_footprint.name, &footprint_data, args.force)?;
-
-    match status {
-        FileWriteStatus::Written => log::debug!("Wrote footprint: {}", ki_footprint.name),
-        FileWriteStatus::Skipped => {
-            log::debug!("Skipped existing footprint: {}", ki_footprint.name)
-        }
-    }
-
-    Ok(())
+    Ok(ki_footprint)
 }
 
 fn is_footprint_graphic_layer(layer_id: i32) -> bool {
@@ -666,7 +723,6 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::KicadVersion;
 
     #[test]
     fn generates_front_courtyard_when_missing() {

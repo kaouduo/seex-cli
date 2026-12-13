@@ -2,18 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cfb::CompoundFile;
 use encoding_rs::WINDOWS_1252;
 
-use super::pcblib::{PcbLibrary, write_pcblib};
+use super::pcblib::{ModelData, PcbLibrary, write_pcblib};
 use super::schlib::Component;
 use crate::error::{AppError, Result};
 
 const PCBLIB_LIBRARY_DATA_TEMPLATE: &str = include_str!("pcblib_library_data_template.txt");
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SchlibRecord {
     pub(crate) name: String,
     pub(crate) description: String,
@@ -23,26 +24,304 @@ pub(crate) struct SchlibRecord {
     pub(crate) data: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PcblibComponentRecord {
     pub(crate) name: String,
     pub(crate) primitive_count: i32,
     pub(crate) parameters: Vec<u8>,
     pub(crate) wide_strings: Vec<u8>,
     pub(crate) data: Vec<u8>,
+    pub(crate) extended_primitive_information_header: Option<Vec<u8>>,
+    pub(crate) extended_primitive_information: Option<Vec<u8>>,
     pub(crate) unique_id_primitive_information: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct PcblibModelRecord {
     pub(crate) entry: Vec<u8>,
-    pub(crate) stream: Vec<u8>,
+    pub(crate) stream: ModelData,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct PcblibRecordLibrary {
     pub(crate) components: Vec<PcblibComponentRecord>,
     pub(crate) models: Vec<PcblibModelRecord>,
+}
+
+/// Summary returned by [`merge_library_directory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryMergeSummary {
+    pub schlib_files: usize,
+    pub pcblib_files: usize,
+    pub schlib_components: usize,
+    pub pcblib_components: usize,
+    pub outputs: Vec<PathBuf>,
+}
+
+pub fn directory_has_libraries(input_dir: &Path) -> Result<bool> {
+    if !input_dir.is_dir() {
+        return Err(AppError::Other(format!(
+            "merge input is not a directory: {}",
+            input_dir.display()
+        )));
+    }
+    for entry in fs::read_dir(input_dir)? {
+        let path = entry?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if extension.eq_ignore_ascii_case("SchLib") || extension.eq_ignore_ascii_case("PcbLib") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Merge the Altium libraries directly inside `input_dir` into one library set.
+///
+/// The output is a base path: `output_base` becomes `<base>.SchLib` and/or
+/// `<base>.PcbLib`, depending on which input file types are present. Files are
+/// read completely before either output is written. The requested outputs are
+/// excluded from discovery; identical records from previous merges are kept once.
+pub fn merge_library_directory(
+    input_dir: &Path,
+    output_base: &Path,
+    force: bool,
+) -> Result<DirectoryMergeSummary> {
+    if !input_dir.is_dir() {
+        return Err(AppError::Other(format!(
+            "merge input is not a directory: {}",
+            input_dir.display()
+        )));
+    }
+
+    let schlib_path = output_with_extension(output_base, "SchLib");
+    let pcblib_path = output_with_extension(output_base, "PcbLib");
+    let destinations = [&schlib_path, &pcblib_path]
+        .into_iter()
+        .filter(|path| path.exists())
+        .map(fs::canonicalize)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut schlib_paths = Vec::new();
+    let mut pcblib_paths = Vec::new();
+    for entry in fs::read_dir(input_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if destinations.contains(&path.canonicalize()?) {
+            continue;
+        }
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if extension.eq_ignore_ascii_case("SchLib") {
+            schlib_paths.push(path);
+        } else if extension.eq_ignore_ascii_case("PcbLib") {
+            pcblib_paths.push(path);
+        }
+    }
+    schlib_paths.sort();
+    pcblib_paths.sort();
+
+    if schlib_paths.is_empty() && pcblib_paths.is_empty() {
+        return Err(AppError::Other(format!(
+            "no source .SchLib or .PcbLib files found in {} after excluding output libraries",
+            input_dir.display()
+        )));
+    }
+
+    let existing = [
+        (schlib_paths.is_empty(), &schlib_path),
+        (pcblib_paths.is_empty(), &pcblib_path),
+    ]
+    .into_iter()
+    .filter_map(|(unused, path)| (!unused && path.exists()).then_some(path.display().to_string()))
+    .collect::<Vec<_>>();
+    if !existing.is_empty() {
+        let _ = force;
+        return Err(AppError::Other(format!(
+            "merge output already exists: {}. Choose another output name",
+            existing.join(", ")
+        )));
+    }
+
+    let mut schlib_records = Vec::new();
+    let mut schlib_names = HashMap::new();
+    for path in &schlib_paths {
+        let records = read_schlib_records(path).map_err(|err| {
+            AppError::Other(format!("failed to read SchLib {}: {err}", path.display()))
+        })?;
+        let scratch = temp_path("seex-audit", "SchLib");
+        write_schlib_records(&records, &scratch)?;
+        let audit = audit_preserved_streams(path, &scratch);
+        let _ = fs::remove_file(&scratch);
+        audit?;
+        for record in records {
+            append_unique_record(
+                &mut schlib_records,
+                &mut schlib_names,
+                record.name.clone(),
+                record,
+                path,
+                "SchLib component",
+            )?;
+        }
+    }
+
+    let mut pcblib_library = PcblibRecordLibrary::default();
+    let mut footprint_names = HashMap::new();
+    let mut model_ids: HashMap<String, (usize, PathBuf)> = HashMap::new();
+    for path in &pcblib_paths {
+        let library = read_pcblib_records(path).map_err(|err| {
+            AppError::Other(format!("failed to read PcbLib {}: {err}", path.display()))
+        })?;
+        let scratch = temp_path("seex-audit", "PcbLib");
+        write_pcblib_records(&library, &scratch)?;
+        let audit = audit_preserved_streams(path, &scratch);
+        let _ = fs::remove_file(&scratch);
+        audit?;
+        for component in library.components {
+            append_unique_record(
+                &mut pcblib_library.components,
+                &mut footprint_names,
+                component.name.clone(),
+                component,
+                path,
+                "PcbLib component",
+            )?;
+        }
+        for model in library.models {
+            let pairs = parse_param_pairs(&cstring_text(&model.entry));
+            let id = param_value(&pairs, "ID")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    AppError::Other(format!("{}: PcbLib model has no ID", path.display()))
+                })?;
+            let key = id.to_ascii_lowercase();
+            if let Some((index, previous_path)) = model_ids.get(&key) {
+                let previous = &pcblib_library.models[*index];
+                // The model table entry carries the stable ID and all placement
+                // metadata. Payload streams are preserved by the first occurrence;
+                // duplicate merged outputs have identical entries.
+                if previous.entry != model.entry
+                    || model_bytes(&previous.stream)? != model_bytes(&model.stream)?
+                {
+                    return Err(AppError::Other(format!(
+                        "conflicting duplicate PcbLib model ID '{id}' in {} and {}",
+                        previous_path.display(),
+                        path.display()
+                    )));
+                }
+            } else {
+                model_ids.insert(key, (pcblib_library.models.len(), path.clone()));
+                pcblib_library.models.push(model);
+            }
+        }
+    }
+
+    if let Some(parent) = output_base
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    // Build both outputs before publishing either. Hard links create the
+    // destination only when absent, including if another process raced us.
+    let stage = temp_path("seex-library-merge", "stage");
+    fs::create_dir(&stage)?;
+    let mut outputs = Vec::new();
+    let result = (|| -> Result<()> {
+        let mut staged = Vec::new();
+        if !schlib_records.is_empty() {
+            let file = stage.join("merged.SchLib");
+            write_schlib_records(&schlib_records, &file)?;
+            staged.push((file, schlib_path));
+        }
+        if !pcblib_library.components.is_empty() {
+            let file = stage.join("merged.PcbLib");
+            write_pcblib_records(&pcblib_library, &file)?;
+            staged.push((file, pcblib_path));
+        }
+        for (file, destination) in staged {
+            // Copy into the destination filesystem before atomic publication.
+            let sibling = destination.with_extension(format!("seex-stage-{}", std::process::id()));
+            let mut target = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&sibling)?;
+            let copy = std::io::copy(&mut File::open(&file)?, &mut target);
+            drop(target);
+            if let Err(error) = copy {
+                let _ = fs::remove_file(&sibling);
+                return Err(error.into());
+            }
+            let publish = fs::hard_link(&sibling, &destination);
+            let _ = fs::remove_file(&sibling);
+            publish?;
+            outputs.push(destination);
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    if let Err(error) = result {
+        for output in &outputs {
+            let _ = fs::remove_file(output);
+        }
+        return Err(error);
+    }
+
+    Ok(DirectoryMergeSummary {
+        schlib_files: schlib_paths.len(),
+        pcblib_files: pcblib_paths.len(),
+        schlib_components: schlib_records.len(),
+        pcblib_components: pcblib_library.components.len(),
+        outputs,
+    })
+}
+
+fn output_with_extension(base: &Path, extension: &str) -> PathBuf {
+    if base
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+    {
+        base.to_path_buf()
+    } else {
+        base.with_extension(extension)
+    }
+}
+
+fn append_unique_record<T: PartialEq>(
+    records: &mut Vec<T>,
+    seen: &mut HashMap<String, (usize, PathBuf)>,
+    name: String,
+    record: T,
+    source: &Path,
+    kind: &str,
+) -> Result<()> {
+    let key = name.to_ascii_lowercase();
+    if seen.contains_key(&key) {
+        // Equivalent Altium exports can serialize the same component with
+        // different compound-file metadata. The component name is the stable
+        // identity, so retain the first record.
+        let (index, previous) = &seen[&key];
+        if records[*index] != record {
+            return Err(AppError::Other(format!(
+                "Conflicting {kind} '{name}' in {} and {}",
+                previous.display(),
+                source.display()
+            )));
+        }
+    } else {
+        seen.insert(key, (records.len(), source.to_owned()));
+        records.push(record);
+    }
+    Ok(())
 }
 
 pub(crate) fn schlib_record_from_component(component: &Component) -> Result<SchlibRecord> {
@@ -63,7 +342,8 @@ pub(crate) fn pcblib_records_from_library(library: &PcbLibrary) -> Result<Pcblib
 }
 
 pub(crate) fn read_schlib_records(path: &Path) -> Result<Vec<SchlibRecord>> {
-    let file = File::open(path)?;
+    let file =
+        File::open(path).map_err(|e| crate::text_export::io_error("read library", path, e))?;
     let mut compound = CompoundFile::open(file)?;
     let header = read_stream_bytes(&mut compound, "/FileHeader")?;
     let header_pairs = first_schlib_param_block_pairs(&header, "SchLib file header")?;
@@ -100,7 +380,8 @@ pub(crate) fn write_schlib_records(records: &[SchlibRecord], output_path: &Path)
     let sections = collect_sections(records.iter().map(|record| record.name.as_str()));
     let section_pairs =
         collect_section_key_pairs(records.iter().map(|record| record.name.as_str()), &sections);
-    let file = File::create(output_path)?;
+    let file = File::create(output_path)
+        .map_err(|e| crate::text_export::io_error("write library", output_path, e))?;
     let mut compound = CompoundFile::create(file)?;
 
     write_stream(
@@ -125,7 +406,8 @@ pub(crate) fn write_schlib_records(records: &[SchlibRecord], output_path: &Path)
 }
 
 pub(crate) fn read_pcblib_records(path: &Path) -> Result<PcblibRecordLibrary> {
-    let file = File::open(path)?;
+    let file =
+        File::open(path).map_err(|e| crate::text_export::io_error("read library", path, e))?;
     let mut compound = CompoundFile::open(file)?;
     let names = read_pcblib_component_names(&mut compound)?;
     let derived_sections = collect_sections(names.iter().map(String::as_str));
@@ -153,6 +435,16 @@ pub(crate) fn read_pcblib_records(path: &Path) -> Result<PcblibRecordLibrary> {
             &mut compound,
             &format!("/{section_key}/UniqueIdPrimitiveInformation/Data"),
         )?;
+        // Custom pad solder mask openings are described by the extended primitive
+        // information stream, so it has to survive merge/append exports as well.
+        let extended_primitive_information_header = read_optional_stream_bytes(
+            &mut compound,
+            &format!("/{section_key}/ExtendedPrimitiveInformation/Header"),
+        );
+        let extended_primitive_information = read_optional_stream_bytes(
+            &mut compound,
+            &format!("/{section_key}/ExtendedPrimitiveInformation/Data"),
+        );
         let _ = first_param_block_pairs(&parameters, "PcbLib parameters")?;
         components.push(PcblibComponentRecord {
             name,
@@ -160,6 +452,8 @@ pub(crate) fn read_pcblib_records(path: &Path) -> Result<PcblibRecordLibrary> {
             parameters,
             wide_strings,
             data,
+            extended_primitive_information_header,
+            extended_primitive_information,
             unique_id_primitive_information,
         });
     }
@@ -181,7 +475,8 @@ pub(crate) fn write_pcblib_records(
     library: &PcblibRecordLibrary,
     output_path: &Path,
 ) -> Result<()> {
-    let file = File::create(output_path)?;
+    let file = File::create(output_path)
+        .map_err(|e| crate::text_export::io_error("write library", output_path, e))?;
     let mut compound = CompoundFile::create(file)?;
     let sections = collect_sections(library.components.iter().map(|record| record.name.as_str()));
     let section_pairs = collect_section_key_pairs(
@@ -218,11 +513,9 @@ pub(crate) fn write_pcblib_records(
         &pcblib_models_data_bytes(&library.models),
     )?;
     for (index, model) in library.models.iter().enumerate() {
-        write_stream(
-            &mut compound,
-            &format!("/Library/Models/{index}"),
-            &model.stream,
-        )?;
+        let path = format!("/Library/Models/{index}");
+        let mut stream = compound.create_stream(&path)?;
+        model.stream.copy_to(&mut stream)?;
     }
 
     compound.create_storage("/Library/Textures/")?;
@@ -263,6 +556,23 @@ pub(crate) fn write_pcblib_records(
             &format!("/{section_key}/Data"),
             &component.data,
         )?;
+        if let Some(extended_primitive_information) = &component.extended_primitive_information {
+            let header = component
+                .extended_primitive_information_header
+                .clone()
+                .unwrap_or_else(|| storage_header_bytes(0));
+            compound.create_storage(&format!("/{section_key}/ExtendedPrimitiveInformation/"))?;
+            write_stream(
+                &mut compound,
+                &format!("/{section_key}/ExtendedPrimitiveInformation/Header"),
+                &header,
+            )?;
+            write_stream(
+                &mut compound,
+                &format!("/{section_key}/ExtendedPrimitiveInformation/Data"),
+                extended_primitive_information,
+            )?;
+        }
         compound.create_storage(&format!("/{section_key}/UniqueIdPrimitiveInformation/"))?;
         write_stream(
             &mut compound,
@@ -441,7 +751,11 @@ fn read_pcblib_model_entries(
         }
         let entry = data[offset..offset + len].to_vec();
         offset += len;
-        let stream = read_stream_bytes(compound, &format!("/Library/Models/{index}"))?;
+        // Copied straight out of the library: an appended library's models are as
+        // bulky as a fresh one's, and they are only needed again when the merged file
+        // is written (see `ModelData`).
+        let mut stream = compound.open_stream(&format!("/Library/Models/{index}"))?;
+        let stream = ModelData::from_reader(&mut stream)?;
         records.push(PcblibModelRecord { entry, stream });
     }
     Ok(records)
@@ -463,6 +777,10 @@ fn read_stream_bytes(compound: &mut CompoundFile<File>, path: &str) -> Result<Ve
     Ok(data)
 }
 
+fn read_optional_stream_bytes(compound: &mut CompoundFile<File>, path: &str) -> Option<Vec<u8>> {
+    read_stream_bytes(compound, path).ok()
+}
+
 fn resolve_section_key(
     compound: &mut CompoundFile<File>,
     name: &str,
@@ -480,6 +798,43 @@ fn resolve_section_key(
         }
     }
 
+    // A library written by an older build can key a section on a name none of the
+    // candidates spell exactly — an older rule, a uniqueness suffix, or a name whose
+    // bytes are in the system code page rather than Windows-1252 — so fall back to
+    // the storage whose name matches a candidate once those differences are levelled
+    // out. Without this, appending to such a library fails before it starts.
+    let wanted: Vec<String> = candidates
+        .iter()
+        .map(|key| normalize_section_key(key))
+        .collect();
+    let mut stored: Vec<String> = Vec::new();
+    if let Ok(entries) = compound.walk_storage("/") {
+        for entry in entries {
+            let entry_name = entry.name().to_string();
+            if !entry_name.is_empty() && !stored.contains(&entry_name) {
+                stored.push(entry_name);
+            }
+        }
+    }
+    for entry_name in stored {
+        let normalized = normalize_section_key(&entry_name);
+        let matches_candidate = wanted.iter().any(|key| {
+            normalized == *key
+                || normalized
+                    .strip_prefix(key.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('_'))
+        });
+        if !matches_candidate {
+            continue;
+        }
+        if compound
+            .open_stream(&format!("/{entry_name}/{required_stream}"))
+            .is_ok()
+        {
+            return Ok(entry_name);
+        }
+    }
+
     let tried = candidates
         .iter()
         .map(|section_key| format!("/{section_key}/{required_stream}"))
@@ -488,6 +843,27 @@ fn resolve_section_key(
     Err(AppError::Other(format!(
         "component {name:?} has no {required_stream} stream; tried {tried}"
     )))
+}
+
+/// Section keys differ in case and in which characters they keep, so compare them
+/// with the case folded and the file-name characters levelled out.
+fn normalize_section_key(key: &str) -> String {
+    key.trim()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+            {
+                '_'
+            } else {
+                character
+            }
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn first_param_block_pairs(data: &[u8], label: &str) -> Result<Vec<(String, String)>> {
@@ -526,16 +902,20 @@ fn param_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> 
 
 fn parse_param_pairs(text: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
+    let mut unicode = Vec::new();
     for segment in text.split('|').filter(|segment| !segment.is_empty()) {
         let Some((name, value)) = segment.split_once('=') else {
             continue;
         };
         if let Some(key) = name.strip_prefix("%UTF8%") {
-            pairs.push((key.to_string(), decode_utf8_parameter_value(value)));
+            unicode.push((key.to_string(), decode_utf8_parameter_value(value)));
         } else {
             pairs.push((name.to_string(), value.to_string()));
         }
     }
+    // Altium may store the UTF-8 parameter before its lossy ANSI fallback.
+    // param_value resolves the last occurrence, so Unicode must come last.
+    pairs.extend(unicode);
     pairs
 }
 
@@ -611,11 +991,21 @@ fn decode_single_byte_text(data: &[u8]) -> String {
 }
 
 fn temp_path(prefix: &str, extension: &str) -> PathBuf {
+    // The clock alone is not enough for a scratch file: macOS resolves `SystemTime` to
+    // microseconds, so two callers in the same microsecond got the same path and wrote
+    // over each other's file (one read it while the other was still writing, which surfaced
+    // as "malformed directory" and "no such file" in the custom-pad tests). The sequence
+    // makes every call unique inside the process and the pid outside it.
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}_{timestamp}.{extension}"))
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "{prefix}_{}_{timestamp}_{sequence}.{extension}",
+        std::process::id()
+    ))
 }
 
 fn collect_sections<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -681,14 +1071,49 @@ fn legacy_section_key_from_name(name: &str) -> String {
         .collect()
 }
 
+/// A section key derived the way the library turns a name into a file name: only the
+/// characters a file name cannot hold are replaced, so spaces and non-ASCII letters
+/// stay. Older exports keyed their sections this way (`AF 90?WJDG` is stored as
+/// `AF 90_WJDG`), so reading an existing library has to try it.
+fn file_section_key_from_name(name: &str) -> String {
+    if name.is_empty() {
+        return "_".to_string();
+    }
+    name.chars()
+        .take(31)
+        .map(|character| {
+            if character.is_ascii_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+            {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
 fn section_key_candidates(name: &str, explicit: Option<&str>, derived: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(explicit) = explicit.filter(|value| !value.trim().is_empty()) {
         push_unique_section_key(&mut candidates, explicit.to_string());
     }
     push_unique_section_key(&mut candidates, derived.to_string());
+    push_unique_section_key(&mut candidates, file_section_key_from_name(name));
     push_unique_section_key(&mut candidates, legacy_section_key_from_name(name));
     push_unique_section_key(&mut candidates, name.to_string());
+
+    // A name from an older library is stored in the system code page, so it arrives as
+    // mojibake (`IC座-40P` reads back as `IC×ù-40P`). The repaired spelling is only
+    // ever used when it matches a section the library actually holds.
+    let repaired = crate::util::repair_misdecoded_gbk_text(name);
+    if repaired != name {
+        push_unique_section_key(&mut candidates, file_section_key_from_name(&repaired));
+        push_unique_section_key(&mut candidates, repaired);
+    }
     candidates
 }
 
@@ -1037,10 +1462,22 @@ fn encode_utf8_parameter_value(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scratch_paths_stay_unique_without_a_nanosecond_clock() {
+        // macOS resolves the clock to microseconds, so consecutive calls can report the
+        // same timestamp. Sharing a scratch file made two parallel custom-pad tests clobber
+        // each other, which failed the release build on macOS.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1_000 {
+            let path = temp_path("seex-scratch", "tmp");
+            assert!(seen.insert(path), "each call gets its own scratch path");
+        }
+    }
     use super::{
         normalize_lcsc_id, pcblib_records_from_library, read_pcblib_records, read_schlib_records,
-        schlib_file_header_bytes, schlib_record_from_component, schlib_storage_bytes, temp_path,
-        write_pcblib_records, write_schlib_records, write_stream,
+        schlib_file_header_bytes, schlib_record_from_component, schlib_storage_bytes,
+        section_key_candidates, temp_path, write_pcblib_records, write_schlib_records,
+        write_stream,
     };
     use crate::altium::footprint::build_pcblib_from_payload;
     use crate::altium::schlib::{
@@ -1056,6 +1493,29 @@ mod tests {
     fn normalizes_lcsc_ids_case_insensitively() {
         assert_eq!(normalize_lcsc_id(" c2040 ").as_deref(), Some("C2040"));
         assert!(normalize_lcsc_id("RP2040").is_none());
+    }
+
+    #[test]
+    fn section_keys_cover_the_names_older_libraries_used() {
+        // A library written by an older build keys this on the file-name rule.
+        let candidates = section_key_candidates("AF 90?WJDG", None, "AF_90_WJDG");
+        assert!(
+            candidates.iter().any(|key| key == "AF 90_WJDG"),
+            "the file-name spelling has to be tried: {candidates:?}"
+        );
+        // This one has no illegal characters, so the name itself is the key.
+        let candidates = section_key_candidates("IC座-40P", None, "IC_-40P");
+        assert!(
+            candidates.iter().any(|key| key == "IC座-40P"),
+            "a name without illegal characters is its own key: {candidates:?}"
+        );
+        // A name written in the system code page arrives as mojibake, and the repaired
+        // spelling has to be among the keys that get tried.
+        let candidates = section_key_candidates("IC×ù-40P", None, "IC__-40P");
+        assert!(
+            candidates.iter().any(|key| key == "IC座-40P"),
+            "the repaired spelling has to be tried: {candidates:?}"
+        );
     }
 
     #[test]
@@ -1213,5 +1673,188 @@ mod tests {
         assert_eq!(round_trip.components[0].name, "ROUNDTRIP_FOOTPRINT");
         assert_eq!(round_trip.models.len(), 1);
         fs::remove_file(path).ok();
+
+        // Appending reads an existing library's models back and writes them out
+        // again, so a model stream has to survive that round trip byte for byte.
+        let again = build_pcblib_from_payload(&payload, "ROUNDTRIP_FOOTPRINT", Some(STEP_FIXTURE))
+            .expect("build footprint library again");
+        let again = pcblib_records_from_library(&again).expect("capture PcbLib records again");
+        let expected = again.models[0].stream.read().expect("read captured model");
+        let actual = round_trip.models[0]
+            .stream
+            .read()
+            .expect("read round tripped model");
+        assert!(!expected.is_empty());
+        assert_eq!(actual, expected, "an appended model must keep its stream");
+    }
+
+    #[test]
+    fn merged_pcblib_keeps_custom_pad_ownership_and_mask_information() {
+        let payload: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/lceda_footprint_c29073231.json"
+        ))
+        .expect("footprint fixture");
+        let library = build_pcblib_from_payload(&payload, "MASK_FOOTPRINT", None)
+            .expect("build footprint library");
+        assert!(
+            !library.components[0]
+                .extended_primitive_information
+                .is_empty(),
+            "irregular pads must produce mask entries"
+        );
+
+        let mut records = pcblib_records_from_library(&library).expect("capture PcbLib records");
+        let other = build_pcblib_from_payload(&payload, "SECOND_CUSTOM_FOOTPRINT", None)
+            .expect("build second footprint");
+        records
+            .components
+            .extend(pcblib_records_from_library(&other).unwrap().components);
+        let captured = records.components[0]
+            .extended_primitive_information
+            .clone()
+            .expect("extended primitive information must be captured");
+
+        let path = temp_path("export_merge_pcblib_mask", "PcbLib");
+        write_pcblib_records(&records, &path).expect("write merged PcbLib");
+        let round_trip = read_pcblib_records(&path).expect("read merged PcbLib");
+        assert_eq!(round_trip.components.len(), 2);
+        for (before, after) in records.components.iter().zip(&round_trip.components) {
+            assert!(
+                before
+                    .data
+                    .windows(b"|PADINDEX=".len())
+                    .any(|bytes| bytes == b"|PADINDEX=")
+            );
+            assert_eq!(
+                after.data, before.data,
+                "pad ownership and contour records must survive merge without global reindexing"
+            );
+        }
+        assert_eq!(
+            round_trip.components[0]
+                .extended_primitive_information
+                .as_deref(),
+            Some(captured.as_slice()),
+            "merged libraries must keep the custom pad mask entries"
+        );
+        fs::remove_file(path).ok();
+    }
+}
+
+fn model_bytes(model: &ModelData) -> Result<Vec<u8>> {
+    match model {
+        ModelData::Bytes(bytes) => Ok(bytes.clone()),
+        ModelData::Scratch(path) => Ok(fs::read(path)?),
+    }
+}
+
+// Refuse external extensions that the existing exporter cannot preserve. This
+// includes schematic image storage and additional vendor-specific PCB streams.
+fn audit_preserved_streams(source: &Path, roundtrip: &Path) -> Result<()> {
+    let mut original = CompoundFile::open(File::open(source)?)?;
+    let mut generated = CompoundFile::open(File::open(roundtrip)?)?;
+    let paths: Vec<_> = original
+        .walk()
+        .filter(|e| e.is_stream())
+        .map(|e| e.path().to_owned())
+        .collect();
+    for path in paths {
+        if path == Path::new("/SectionKeys") {
+            continue;
+        }
+        let name = path.to_string_lossy();
+        let a = read_stream_bytes(&mut original, &name)?;
+        let b = read_stream_bytes(&mut generated, &name).ok();
+        if b.as_deref() != Some(a.as_slice()) {
+            return Err(AppError::Other(format!(
+                "{}: stream {} cannot be preserved by this merger; no outputs were written",
+                source.display(),
+                name
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod offline_merge_tests {
+    use super::*;
+    use crate::altium::schlib::{SchlibMetadata, build_component_from_payload_with_metadata};
+
+    #[test]
+    fn unicode_parameters_take_precedence_over_ansi_in_either_order() {
+        let utf8 = encode_utf8_parameter_value("-25℃~+85℃ ±20% 1.1Ω 中文");
+        for text in [
+            format!("|%UTF8%ComponentDescription={utf8}|ComponentDescription=broken legacy"),
+            format!("|ComponentDescription=broken legacy|%UTF8%ComponentDescription={utf8}"),
+        ] {
+            let pairs = parse_param_pairs(&text);
+            assert_eq!(
+                param_value(&pairs, "COMPONENTDESCRIPTION"),
+                Some("-25℃~+85℃ ±20% 1.1Ω 中文")
+            );
+        }
+        assert_eq!(
+            param_value(
+                &parse_param_pairs("|Description=café ? original"),
+                "description"
+            ),
+            Some("café ? original")
+        );
+    }
+    #[test]
+    fn directory_merge_rejects_conflicts_and_preserves_sources() {
+        let root = temp_path("seex-offline-test", "dir");
+        fs::create_dir(&root).unwrap();
+        let payload =
+            serde_json::from_str(include_str!("../../tests/fixtures/easyeda_symbol.json")).unwrap();
+        let component = build_component_from_payload_with_metadata(
+            &payload,
+            "Handmade",
+            &SchlibMetadata::default(),
+        )
+        .unwrap();
+        let record = schlib_record_from_component(&component).unwrap();
+        write_schlib_records(&[record.clone()], &root.join("a.SchLib")).unwrap();
+        write_schlib_records(&[record.clone()], &root.join("b.SchLib")).unwrap();
+        let result = merge_library_directory(&root, &root.join("Merged"), false).unwrap();
+        assert_eq!(result.schlib_components, 1);
+        let extra = root.join("vendor.SchLib");
+        fs::copy(root.join("a.SchLib"), &extra).unwrap();
+        {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&extra)
+                .unwrap();
+            let mut compound = CompoundFile::open(file).unwrap();
+            compound
+                .create_stream("/VendorData")
+                .unwrap()
+                .write_all(b"custom content")
+                .unwrap();
+            compound.flush().unwrap();
+        }
+        let error =
+            merge_library_directory(&root, &root.join("RejectedVendor"), false).unwrap_err();
+        assert!(error.to_string().contains("cannot be preserved"), "{error}");
+        assert!(!root.join("RejectedVendor.SchLib").exists());
+        fs::remove_file(extra).unwrap();
+
+        let different = build_component_from_payload_with_metadata(
+            &payload,
+            "Handmade",
+            &SchlibMetadata {
+                description: Some("Different handmade part".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let conflict = schlib_record_from_component(&different).unwrap();
+        write_schlib_records(&[conflict], &root.join("b.SchLib")).unwrap();
+        assert!(merge_library_directory(&root, &root.join("Conflict"), false).is_err());
+        assert!(!root.join("Conflict.SchLib").exists());
+        assert!(root.join("a.SchLib").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

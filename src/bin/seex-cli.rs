@@ -164,7 +164,7 @@ async fn run(command: Commands) -> AnyResult<(Value, bool)> {
         } => {
             let item = client.select_item(&keyword, index).await?;
             let path =
-                seex::altium::workflow::download_step(&client, &item, &output, force).await?;
+                seex::altium::workflow::download_step(&client, &item, &output, force, &seex::step_model::ModelCleanup::new(false)).await?;
             let bytes = fs::read(&path)?;
             if !bytes.windows(13).any(|w| w == b"ISO-10303-21;") {
                 return Err(format!("downloaded file is not STEP: {}", path.display()).into());
@@ -232,6 +232,7 @@ async fn run(command: Commands) -> AnyResult<(Value, bool)> {
                             full,
                             force,
                             kicad_version: KicadVersion::V6,
+                            models: std::sync::Arc::new(seex::step_model::ModelCleanup::new(false)),
                         },
                         english_metadata,
                         1,
@@ -268,6 +269,7 @@ async fn run(command: Commands) -> AnyResult<(Value, bool)> {
                             full,
                             force,
                             kicad_version: KicadVersion::V6,
+                            models: std::sync::Arc::new(seex::step_model::ModelCleanup::new(false)),
                         },
                         english_metadata,
                         parallel,
@@ -293,6 +295,7 @@ async fn run(command: Commands) -> AnyResult<(Value, bool)> {
                 english_metadata,
                 parallel,
                 continue_on_error,
+                append: false,
                 progress: None,
             })
             .await?;
@@ -347,7 +350,7 @@ async fn run(command: Commands) -> AnyResult<(Value, bool)> {
                     }
                     if pcblib || full {
                         paths.push(
-                            seex::altium::workflow::export_pcblib(&client, &item, &output, force)
+                            seex::altium::workflow::export_pcblib(&client, &item, &output, force, &seex::step_model::ModelCleanup::new(false))
                                 .await?,
                         );
                     }
@@ -402,7 +405,8 @@ async fn run(command: Commands) -> AnyResult<(Value, bool)> {
                     english_metadata,
                     force,
                     schematic_stroke_color: [128, 0, 0],
-                    schematic_fill_color: [255, 255, 176],
+                    schematic_fill_color: Some([255, 255, 176]),
+                    models: std::sync::Arc::new(seex::step_model::ModelCleanup::new(false)),
                     progress: None,
                 },
             )
